@@ -1,0 +1,420 @@
+--=====================================================================
+--  MM2 Trade Freeze v2 — SERVER LOCK
+--  Congela o estado no SERVIDOR (bloqueando o FireServer de saída)
+--  + congela a camada visual local pra não haver flicker.
+--
+--  MODE = "replay" -> deixa o remove passar e re-adiciona o item
+--                     (confirmado pelo drop do card). Tolerante.
+--  MODE = "block"  -> engole TODO FireServer de trade enquanto ativo.
+--                     Trava dura, zero flicker, mas trava o "aceitar".
+--=====================================================================
+
+if getgenv and getgenv().MM2TradeFreezeV2 and getgenv().MM2TradeFreezeV2.Unload then
+    pcall(getgenv().MM2TradeFreezeV2.Unload)
+end
+
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui   = LocalPlayer:WaitForChild("PlayerGui")
+
+local CFG = {
+    MODE         = "replay",   -- "replay" | "block"
+    KEYWORDS     = { "trade", "offer", "troca" },
+    POLL         = 0.10,
+    REPLAY_DELAY = 0.20,       -- espera o drop replicar antes de re-adicionar
+    COOLDOWN     = 0.45,       -- anti-loop
+    MAX_CARD     = Vector2.new(260, 260),
+    MIN_CARD     = Vector2.new(28, 28),
+}
+
+local State = {
+    frozen     = false,
+    overlay    = nil,
+    layer      = nil,
+    container  = nil,
+    hidden     = {},
+    remotes    = {},
+    addQueue   = {},   -- calls de ADD confirmados (FIFO)
+    pending    = nil,  -- call aguardando confirmação
+    suppressed = false,
+    lastFire   = 0,
+    lastCount  = 0,
+    conns      = {},
+    ui         = nil,
+}
+
+--=====================================================================
+-- DETECÇÃO (igual à v1)
+--=====================================================================
+local function isCard(obj, c)
+    if not obj or not obj:IsA("GuiObject") or obj == c then return false end
+    local s = obj.AbsoluteSize
+    if s.X < CFG.MIN_CARD.X or s.Y < CFG.MIN_CARD.Y then return false end
+    if s.X > CFG.MAX_CARD.X or s.Y > CFG.MAX_CARD.Y then return false end
+    for _, d in ipairs(obj:GetDescendants()) do
+        if d:IsA("ImageLabel") or d:IsA("ViewportFrame") or d:IsA("TextLabel") then
+            return true
+        end
+    end
+    return false
+end
+
+local function hasCardAncestor(obj, c)
+    local p = obj.Parent
+    while p and p ~= c do
+        if isCard(p, c) then return true end
+        p = p.Parent
+    end
+    return false
+end
+
+local function matches(name)
+    local l = string.lower(name)
+    for _, k in ipairs(CFG.KEYWORDS) do
+        if string.find(l, k, 1, true) then return true end
+    end
+    return false
+end
+
+local function findGui()
+    for _, d in ipairs(PlayerGui:GetDescendants()) do
+        if d:IsA("ScreenGui") and d.Visible and matches(d.Name) then
+            for _, c in ipairs(d:GetChildren()) do
+                if isCard(c, d) then return d end
+            end
+        end
+    end
+end
+
+local function findContainer(gui)
+    local list = {}
+    for _, d in ipairs(gui:GetDescendants()) do
+        if d:IsA("GuiObject") and d.AbsoluteSize.X > 60 and d.AbsoluteSize.Y > 60 then
+            for _, c in ipairs(d:GetChildren()) do
+                if isCard(c, d) then table.insert(list, d) break end
+            end
+        end
+    end
+    table.sort(list, function(a, b) return a.AbsolutePosition.X < b.AbsolutePosition.X end)
+    return list[1]
+end
+
+local function cardsOf(c)
+    local out = {}
+    for _, o in ipairs(c:GetDescendants()) do
+        if isCard(o, c) and not hasCardAncestor(o, c) then table.insert(out, o) end
+    end
+    return out
+end
+
+local function refreshRemotes()
+    table.clear(State.remotes)
+    for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+        if d:IsA("RemoteEvent") and matches(d.Name) then
+            State.remotes[d] = true
+        end
+    end
+end
+
+--=====================================================================
+-- HOOK DE SAÍDA  (a parte que o outro jogador "sente")
+--=====================================================================
+local function installHook()
+    local mt = getrawmetatable(game)
+    local old = mt.__namecall
+    setreadonly(mt, false)
+    mt.__namecall = newcclosure(function(self, ...)
+        local method = getnamecallmethod()
+        if method == "FireServer" and State.remotes[self] and not State.suppressed then
+            local args = table.pack(...)
+
+            if State.frozen and CFG.MODE == "block" then
+                return -- engole: o servidor nunca fica sabendo
+            end
+            State.pending = { remote = self, args = args }
+        end
+        return old(self, ...)
+    end)
+    setreadonly(mt, true)
+end
+
+--=====================================================================
+-- RE-ADD (modo replay)
+--=====================================================================
+local function replayLastAdd()
+    if not State.frozen or CFG.MODE ~= "replay" then return end
+    if os.clock() - State.lastFire < CFG.COOLDOWN then return end
+    local entry = State.addQueue[#State.addQueue]
+    if not entry then return end
+
+    State.lastFire = os.clock()
+    State.suppressed = true
+    pcall(function()
+        entry.remote:FireServer(table.unpack(entry.args, 1, entry.args.n))
+    end)
+    State.suppressed = false
+end
+
+--=====================================================================
+-- CAMADA VISUAL (anti-flicker)
+--=====================================================================
+local function ensureOverlay()
+    if State.overlay and State.overlay.Parent then return State.overlay end
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "MM2TFV2Overlay"
+    sg.ResetOnSpawn = false
+    sg.IgnoreGuiInset = true
+    sg.DisplayOrder = 10_000
+    sg.Parent = PlayerGui
+    State.overlay = sg
+    return sg
+end
+
+local function syncLayer()
+    local c, l = State.container, State.layer
+    if not (c and c.Parent and l) then return end
+    l.Position = UDim2.fromOffset(c.AbsolutePosition.X, c.AbsolutePosition.Y)
+    l.Size = UDim2.fromOffset(c.AbsoluteSize.X, c.AbsoluteSize.Y)
+end
+
+local function paint(cards, c, layer)
+    for _, ch in ipairs(layer:GetChildren()) do ch:Destroy() end
+    for _, card in ipairs(cards) do
+        local cl = card:Clone()
+        cl.AnchorPoint = card.AnchorPoint
+        cl.Position = UDim2.fromOffset(
+            card.AbsolutePosition.X - c.AbsolutePosition.X,
+            card.AbsolutePosition.Y - c.AbsolutePosition.Y)
+        cl.Size = UDim2.fromOffset(card.AbsoluteSize.X, card.AbsoluteSize.Y)
+        cl.Visible, cl.Active = true, false
+        cl.Parent = layer
+    end
+end
+
+local function hideOriginals()
+    local c = State.container
+    if not c then return end
+    for _, o in ipairs(c:GetDescendants()) do
+        if isCard(o, c) and o.Visible then
+            o.Visible = false
+            State.hidden[o] = true
+        end
+    end
+end
+
+local function restoreOriginals()
+    for o in pairs(State.hidden) do
+        if o.Parent then o.Visible = true end
+    end
+    table.clear(State.hidden)
+end
+
+--=====================================================================
+-- NÚCLEO
+--=====================================================================
+local updateStatus
+
+local function freeze()
+    local gui = findGui()
+    if not gui then return false, "sem trade aberta" end
+    local c = findContainer(gui)
+    if not c then return false, "oferta nao localizada" end
+    local cards = cardsOf(c)
+    if #cards == 0 then return false, "adicione a arma primeiro" end
+
+    State.container = c
+    State.lastCount = #cards
+
+    local layer = Instance.new("Frame")
+    layer.BackgroundTransparency = 1
+    layer.ZIndex = 5
+    layer.Parent = ensureOverlay()
+    State.layer = layer
+    syncLayer()
+    paint(cards, c, layer)
+    hideOriginals()
+
+    State.frozen = true
+    updateStatus()
+    return true
+end
+
+local function unfreeze()
+    State.frozen = false
+    restoreOriginals()
+    if State.layer then State.layer:Destroy() State.layer = nil end
+    State.container, State.pending = nil, nil
+    updateStatus()
+end
+
+-- Loop: detecta mudança de contagem e reconcilia
+local acc = 0
+State.conns[#State.conns + 1] = RunService.Heartbeat:Connect(function(dt)
+    acc = acc + dt
+    if acc < CFG.POLL then return end
+    acc = 0
+
+    if not State.frozen then return end
+    if not (State.container and State.container.Parent) then
+        unfreeze()
+        updateStatus("Inactive (trade fechada)")
+        return
+    end
+
+    syncLayer()
+    hideOriginals()
+
+    local n = #cardsOf(State.container)
+
+    if n > State.lastCount then
+        if State.pending then
+            table.insert(State.addQueue, State.pending)
+            if #State.addQueue > 16 then table.remove(State.addQueue, 1) end
+            State.pending = nil
+        end
+        State.lastCount = n
+    elseif n < State.lastCount then
+        State.lastCount = n
+        task.delay(CFG.REPLAY_DELAY, replayLastAdd)
+    end
+end)
+
+--=====================================================================
+-- UI
+--=====================================================================
+local function makeButton(parent, text, color, order, cb)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(1, -24, 0, 30)
+    b.Position = UDim2.new(0, 12, 0, 70 + (order - 1) * 34)
+    b.BackgroundColor3 = color
+    b.BorderSizePixel = 0
+    b.Font = Enum.Font.GothamMedium
+    b.TextSize = 13
+    b.TextColor3 = Color3.fromRGB(235, 238, 245)
+    b.Text = text
+    b.Parent = parent
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+    b.MouseButton1Click:Connect(cb)
+    return b
+end
+
+local function buildUI()
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "MM2TFV2UI"
+    sg.ResetOnSpawn = false
+    sg.DisplayOrder = 10_001
+    sg.Parent = PlayerGui
+    State.ui = sg
+
+    local win = Instance.new("Frame")
+    win.Size = UDim2.fromOffset(240, 200)
+    win.Position = UDim2.new(0, 20, 0.32, 0)
+    win.BackgroundColor3 = Color3.fromRGB(22, 24, 29)
+    win.BorderSizePixel = 0
+    win.Active = true
+    win.Parent = sg
+    Instance.new("UICorner", win).CornerRadius = UDim.new(0, 10)
+    local st = Instance.new("UIStroke", win)
+    st.Color = Color3.fromRGB(60, 66, 78)
+
+    local title = Instance.new("Frame")
+    title.Size = UDim2.new(1, 0, 0, 34)
+    title.BackgroundColor3 = Color3.fromRGB(30, 33, 40)
+    title.BorderSizePixel = 0
+    title.Parent = win
+    Instance.new("UICorner", title).CornerRadius = UDim.new(0, 10)
+
+    local tl = Instance.new("TextLabel")
+    tl.Size = UDim2.new(1, -16, 1, 0)
+    tl.Position = UDim2.new(0, 12, 0, 0)
+    tl.BackgroundTransparency = 1
+    tl.Font = Enum.Font.GothamBold
+    tl.TextSize = 13
+    tl.TextColor3 = Color3.fromRGB(235, 238, 245)
+    tl.TextXAlignment = Enum.TextXAlignment.Left
+    tl.Text = "MM2 Trade Freeze v2"
+    tl.Parent = title
+
+    local pill = Instance.new("Frame")
+    pill.Size = UDim2.new(1, -24, 0, 26)
+    pill.Position = UDim2.new(0, 12, 0, 40)
+    pill.BackgroundColor3 = Color3.fromRGB(70, 74, 84)
+    pill.BorderSizePixel = 0
+    pill.Parent = win
+    Instance.new("UICorner", pill).CornerRadius = UDim.new(0, 13)
+
+    local pl = Instance.new("TextLabel")
+    pl.Size = UDim2.new(1, 0, 1, 0)
+    pl.BackgroundTransparency = 1
+    pl.Font = Enum.Font.GothamMedium
+    pl.TextSize = 12
+    pl.TextColor3 = Color3.fromRGB(235, 238, 245)
+    pl.Text = "Inactive"
+    pl.Parent = pill
+
+    function updateStatus(extra)
+        if not (pill and pill.Parent) then return end
+        if State.frozen then
+            pill.BackgroundColor3 = Color3.fromRGB(46, 160, 92)
+            pl.Text = extra or ("Active (" .. CFG.MODE .. ")")
+        else
+            pill.BackgroundColor3 = Color3.fromRGB(70, 74, 84)
+            pl.Text = extra or "Inactive"
+        end
+    end
+
+    makeButton(win, "Freeze Trade", Color3.fromRGB(88, 166, 255), 1, function()
+        local ok, msg = freeze()
+        updateStatus(ok and nil or ("Inactive — " .. msg))
+    end)
+    makeButton(win, "Unfreeze Trade", Color3.fromRGB(70, 74, 84), 2, function()
+        if State.frozen then unfreeze() updateStatus("Inactive (liberado)") end
+    end)
+    makeButton(win, "Refresh Trade", Color3.fromRGB(46, 50, 60), 3, function()
+        local was = State.frozen
+        if was then unfreeze() end
+        if was then freeze() end
+        updateStatus()
+    end)
+
+    local drag, dStart, sPos
+    title.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1
+            or i.UserInputType == Enum.UserInputType.Touch then
+            drag, dStart, sPos = true, i.Position, win.Position
+        end
+    end)
+    State.conns[#State.conns + 1] = game:GetService("UserInputService").InputChanged:Connect(function(i)
+        if drag then
+            local d = i.Position - dStart
+            win.Position = UDim2.new(sPos.X.Scale, sPos.X.Offset + d.X,
+                                     sPos.Y.Scale, sPos.Y.Offset + d.Y)
+        end
+    end)
+    State.conns[#State.conns + 1] = game:GetService("UserInputService").InputEnded:Connect(function()
+        drag = false
+    end)
+
+    updateStatus()
+end
+
+--=====================================================================
+local function unload()
+    unfreeze()
+    for _, c in ipairs(State.conns) do c:Disconnect() end
+    if State.overlay then State.overlay:Destroy() end
+    if State.ui then State.ui:Destroy() end
+    if getgenv then getgenv().MM2TradeFreezeV2 = nil end
+end
+
+if getgenv then getgenv().MM2TradeFreezeV2 = { Unload = unload } end
+
+refreshRemotes()
+task.spawn(function()
+    while task.wait(3) do refreshRemotes() end
+end)
+installHook()
+buildUI()
